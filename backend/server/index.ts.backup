@@ -1,0 +1,504 @@
+import express, { Request, Response } from "express";
+import cors from "cors";
+import bodyParser from "body-parser";
+import { createServer } from "http";
+import { Server } from "socket.io";
+import prisma from "./prisma/client";
+import { GoogleGenAI } from "@google/genai";
+
+// Import API Routes
+import securityRoutes from './routes/security';
+import parcelsRoutes from './routes/parcels';
+import couriersRoutes from './routes/couriers';
+import trackingRoutes from './routes/tracking';
+import analyticsRoutes from './routes/analytics';
+
+// Initialize App & Socket.io
+const app = express();
+const httpServer = createServer(app);
+const io = new Server(httpServer, {
+  cors: { origin: "*", methods: ["GET", "POST"] },
+});
+
+const PORT = process.env.PORT || 3000;
+
+// Initialize Gemini (Server-Side)
+const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+
+app.use(cors());
+app.use(bodyParser.json());
+
+// Mount API Routes
+app.use('/api/security', securityRoutes);
+app.use('/api/parcels', parcelsRoutes);
+app.use('/api/couriers', couriersRoutes);
+app.use('/api/tracking', trackingRoutes);
+app.use('/api/analytics', analyticsRoutes);
+
+// Health check endpoint
+app.get('/api/health', (req: Request, res: Response) => {
+  res.json({ status: 'ok', message: 'Yalidine API Server Running' });
+});
+
+// --- WEBSOCKETS ---
+io.on("connection", (socket) => {
+  console.log("Client connected:", socket.id);
+
+  socket.on("disconnect", () => {
+    console.log("Client disconnected");
+  });
+});
+
+// --- PARCEL ENDPOINTS ---
+
+app.get("/api/parcels", async (req: Request, res: Response) => {
+  try {
+    const result = await pool.query(
+      "SELECT * FROM parcels ORDER BY created_at DESC"
+    );
+
+    const parcels = await Promise.all(
+      result.rows.map(async (p) => {
+        const history = await pool.query(
+          "SELECT * FROM parcel_history WHERE parcel_id = $1 ORDER BY timestamp DESC",
+          [p.id]
+        );
+        // Fetch IoT data if available
+        const iot = await pool.query(
+          "SELECT * FROM iot_telemetry WHERE parcel_id = $1 ORDER BY timestamp DESC LIMIT 1",
+          [p.id]
+        );
+
+        return {
+          ...p,
+          sender: { name: p.sender_name, address: p.sender_address },
+          recipient: {
+            name: p.recipient_name,
+            address: p.recipient_address,
+            phone: p.recipient_phone,
+            email: p.recipient_email,
+          },
+          details: {
+            weight: p.weight,
+            dimensions: p.dimensions,
+            codAmount: p.cod_amount,
+            value: p.declared_value,
+          },
+          currentLocation: {
+            lat: p.current_lat,
+            lng: p.current_lng,
+            name: p.current_location_name,
+          },
+          courierId: p.courier_id,
+          assignedToManifest: p.assigned_to_manifest,
+          history: history.rows,
+          telemetry: iot.rows[0] || null,
+        };
+      })
+    );
+
+    res.json(parcels);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Database error" });
+  }
+});
+
+// --- SECURITY & TAMPERING ENDPOINTS ---
+
+// Get all security events
+app.get("/api/security/events", async (req: Request, res: Response) => {
+  try {
+    // Get all parcels with telemetry
+    const parcelsResult = await pool.query(`
+      SELECT p.*, t.temperature, t.humidity, t.shock_g, t.light_lux, 
+             t.battery_level, t.is_seal_broken, t.timestamp as telemetry_timestamp
+      FROM parcels p
+      LEFT JOIN iot_telemetry t ON p.id = t.parcel_id
+      ORDER BY t.timestamp DESC
+    `);
+
+    // Get anomalies
+    const anomaliesResult = await pool.query(`
+      SELECT * FROM anomalies 
+      WHERE resolved = false 
+      ORDER BY timestamp DESC
+    `);
+
+    const securityEvents = [];
+
+    // Process parcels for security threats
+    for (const parcel of parcelsResult.rows) {
+      // Check for unauthorized/unassigned parcels
+      if (!parcel.assigned_to_manifest && parcel.id.includes("UNASSIGNED")) {
+        securityEvents.push({
+          id: `SEC-${parcel.id}`,
+          type: "UNAUTHORIZED_TAG",
+          severity: "CRITICAL",
+          location: {
+            lat: parcel.current_lat,
+            lng: parcel.current_lng,
+            name: parcel.current_location_name,
+          },
+          timestamp: new Date(),
+          description: `Unauthorized Tag Duplication - RFID ${parcel.rfid_tag?.substring(
+            0,
+            12
+          )}... detected without manifest entry`,
+          parcelId: parcel.id,
+        });
+      }
+
+      // Check telemetry for tampering
+      if (parcel.is_seal_broken) {
+        securityEvents.push({
+          id: `SEAL-${parcel.id}`,
+          type: "SEAL_BROKEN",
+          severity: "HIGH",
+          location: {
+            lat: parcel.current_lat,
+            lng: parcel.current_lng,
+            name: parcel.current_location_name,
+          },
+          timestamp: parcel.telemetry_timestamp || new Date(),
+          description: `Tamper-evident seal broken on parcel ${parcel.id}`,
+          parcelId: parcel.id,
+        });
+      }
+
+      // Light exposure detection
+      if (parcel.light_lux && parcel.light_lux > 100) {
+        securityEvents.push({
+          id: `LIGHT-${parcel.id}`,
+          type: "LIGHT_EXPOSURE",
+          severity: "MEDIUM",
+          location: {
+            lat: parcel.current_lat,
+            lng: parcel.current_lng,
+            name: parcel.current_location_name,
+          },
+          timestamp: parcel.telemetry_timestamp || new Date(),
+          description: `Unexpected light exposure detected (${parcel.light_lux.toFixed(
+            0
+          )} lux) - Possible unauthorized opening`,
+          parcelId: parcel.id,
+        });
+      }
+
+      // Shock detection
+      if (parcel.shock_g && parcel.shock_g > 2.0) {
+        securityEvents.push({
+          id: `SHOCK-${parcel.id}`,
+          type: "SHOCK_DETECTED",
+          severity: "MEDIUM",
+          location: {
+            lat: parcel.current_lat,
+            lng: parcel.current_lng,
+            name: parcel.current_location_name,
+          },
+          timestamp: parcel.telemetry_timestamp || new Date(),
+          description: `High impact shock detected (${parcel.shock_g.toFixed(
+            1
+          )}G) - Potential drop or rough handling`,
+          parcelId: parcel.id,
+        });
+      }
+    }
+
+    // Convert anomalies to security events
+    for (const anomaly of anomaliesResult.rows) {
+      if (anomaly.type === "SECURITY_BREACH") {
+        const parcel = parcelsResult.rows.find(
+          (p) => p.id === anomaly.parcel_id
+        );
+        securityEvents.push({
+          id: anomaly.id,
+          type: "SECURITY_BREACH",
+          severity: anomaly.severity,
+          location: parcel
+            ? {
+                lat: parcel.current_lat,
+                lng: parcel.current_lng,
+                name: parcel.current_location_name,
+              }
+            : { lat: 36.7528, lng: 3.042, name: "Unknown Location" },
+          timestamp: anomaly.timestamp,
+          description: anomaly.description,
+          parcelId: anomaly.parcel_id,
+          anomalyId: anomaly.id,
+        });
+      }
+    }
+
+    res.json(securityEvents);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to fetch security events" });
+  }
+});
+
+// Quarantine a parcel
+app.post(
+  "/api/security/quarantine/:parcelId",
+  async (req: Request, res: Response) => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { parcelId } = req.params;
+
+      await client.query(
+        "UPDATE parcels SET status = $1, current_location_name = $2 WHERE id = $3",
+        ["EXCEPTION", "QUARANTINE - Security Hold", parcelId]
+      );
+
+      await client.query(
+        "INSERT INTO parcel_history (parcel_id, status, description, location) VALUES ($1, $2, $3, $4)",
+        [
+          parcelId,
+          "EXCEPTION",
+          "Parcel quarantined due to security threat",
+          "QUARANTINE - Security Hold",
+        ]
+      );
+
+      await client.query("COMMIT");
+
+      // Emit real-time update
+      io.emit("security_action", {
+        action: "QUARANTINE",
+        parcelId,
+        timestamp: new Date(),
+      });
+
+      res.json({ message: "Parcel quarantined successfully", parcelId });
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error(err);
+      res.status(500).json({ error: "Failed to quarantine parcel" });
+    } finally {
+      client.release();
+    }
+  }
+);
+
+// Disable RFID tag
+app.post(
+  "/api/security/disable-tag/:parcelId",
+  async (req: Request, res: Response) => {
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { parcelId } = req.params;
+
+      await client.query(
+        "UPDATE parcels SET status = $1, current_location_name = $2 WHERE id = $3",
+        ["EXCEPTION", "TAG DISABLED - Security Protocol", parcelId]
+      );
+
+      await client.query(
+        "INSERT INTO parcel_history (parcel_id, status, description, location) VALUES ($1, $2, $3, $4)",
+        [
+          parcelId,
+          "EXCEPTION",
+          "RFID tag disabled due to security protocol",
+          "TAG DISABLED - Security Protocol",
+        ]
+      );
+
+      await client.query("COMMIT");
+
+      // Emit real-time update
+      io.emit("security_action", {
+        action: "TAG_DISABLED",
+        parcelId,
+        timestamp: new Date(),
+      });
+
+      res.json({ message: "Tag disabled successfully", parcelId });
+    } catch (err) {
+      await client.query("ROLLBACK");
+      console.error(err);
+      res.status(500).json({ error: "Failed to disable tag" });
+    } finally {
+      client.release();
+    }
+  }
+);
+
+// Get security statistics
+app.get("/api/security/stats", async (req: Request, res: Response) => {
+  try {
+    const totalParcelsResult = await pool.query("SELECT COUNT(*) FROM parcels");
+    const activeParcelsResult = await pool.query(`
+      SELECT COUNT(*) FROM parcels 
+      WHERE status NOT IN ('DELIVERED', 'EXCEPTION')
+    `);
+    const unresolvedAnomaliesResult = await pool.query(`
+      SELECT COUNT(*) FROM anomalies WHERE resolved = false
+    `);
+    const sealBreachesResult = await pool.query(`
+      SELECT COUNT(*) FROM iot_telemetry WHERE is_seal_broken = true
+    `);
+
+    res.json({
+      totalParcels: parseInt(totalParcelsResult.rows[0].count),
+      activeParcels: parseInt(activeParcelsResult.rows[0].count),
+      unresolvedAnomalies: parseInt(unresolvedAnomaliesResult.rows[0].count),
+      sealBreaches: parseInt(sealBreachesResult.rows[0].count),
+    });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to fetch statistics" });
+  }
+});
+
+// Get anomalies
+app.get("/api/anomalies", async (req: Request, res: Response) => {
+  try {
+    const result = await pool.query(`
+      SELECT * FROM anomalies 
+      ORDER BY timestamp DESC
+    `);
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Failed to fetch anomalies" });
+  }
+});
+
+// Update Status & Emit Event
+app.put("/api/parcels/:id/status", async (req: Request, res: Response) => {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { id } = req.params;
+    const { status, location, lat, lng } = req.body;
+
+    await client.query(
+      "UPDATE parcels SET status = $1, current_location_name = $2, current_lat = $3, current_lng = $4 WHERE id = $5",
+      [status, location, lat || 0, lng || 0, id]
+    );
+
+    await client.query(
+      "INSERT INTO parcel_history (parcel_id, status, description, location) VALUES ($1, $2, $3, $4)",
+      [id, status, `Status updated to ${status}`, location]
+    );
+
+    await client.query("COMMIT");
+
+    // Emit Real-Time Update
+    io.emit("parcel_update", { id, status, location });
+
+    res.json({ message: "Status updated" });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    res.status(500).json({ error: "Failed to update status" });
+  } finally {
+    client.release();
+  }
+});
+
+// --- IOT TELEMETRY ENDPOINT (Hackathon Feature) ---
+// Ingests data from physical sensors or simulation
+app.post("/api/iot", async (req: Request, res: Response) => {
+  const { parcelId, temp, shock, light, battery } = req.body;
+  try {
+    await pool.query(
+      `INSERT INTO iot_telemetry (parcel_id, temperature, shock_g, light_lux, battery_level) 
+             VALUES ($1, $2, $3, $4, $5)`,
+      [parcelId, temp, shock, light, battery]
+    );
+
+    // Check for anomalies immediately (Agent Logic)
+    if (light > 100) {
+      // Simulate "Sentinel" agent reacting to light (open box)
+      io.emit("anomaly_alert", {
+        type: "SECURITY_BREACH",
+        message: `Parcel ${parcelId} opened in transit! Light: ${light} lux.`,
+        severity: "CRITICAL",
+      });
+    }
+
+    io.emit("telemetry_update", { parcelId, temp, shock, light });
+    res.status(201).json({ message: "Telemetry received" });
+  } catch (err) {
+    res.status(500).json({ error: "IoT Ingest Failed" });
+  }
+});
+
+// --- AGENTIC AI ENDPOINT ---
+// Trigger server-side agents to reason about the DB state
+app.post("/api/agent/run", async (req: Request, res: Response) => {
+  const { agentName, prompt } = req.body;
+
+  try {
+    if (!process.env.API_KEY) throw new Error("No API Key");
+
+    // Server-side Gemini Call
+    const response = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: `You are ${agentName}, an autonomous logistics agent. 
+            Analyze this system state: ${prompt}. 
+            Return a JSON action: { "action": "LOCK" | "REROUTE" | "NOTIFY", "reason": "..." }`,
+    });
+
+    const result = response.text;
+
+    // Log the agent's thought process
+    await pool.query(
+      "INSERT INTO agent_logs (agent_name, action_type, details) VALUES ($1, $2, $3)",
+      [agentName, "REASONING", result]
+    );
+
+    res.json({ result });
+  } catch (e) {
+    res.status(500).json({ error: "Agent execution failed" });
+  }
+});
+
+// --- CHATBOT QUERY ENGINE (Server-Side AI) ---
+app.post("/api/query", async (req: Request, res: Response) => {
+  const { userQuestion } = req.body;
+
+  if (!process.env.API_KEY) {
+    return res.status(503).json({ answer: "AI Service Unavailable (No Key)" });
+  }
+
+  try {
+    // 1. Generate SQL
+    const sqlGen = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: `Convert natural language to SQL for Postgres.
+            Tables: parcels(id, status, sender_name, recipient_name), couriers(name, vehicle_id).
+            Question: "${userQuestion}"
+            Return ONLY the raw SQL query. No markdown.`,
+    });
+
+    const sql = sqlGen.text
+      ?.replace(/```sql/g, "")
+      .replace(/```/g, "")
+      .trim();
+    if (!sql) throw new Error("Failed to generate SQL");
+
+    // 2. Execute SQL (Read-Only wrapper ideally)
+    // Note: In prod, use a read-only DB user
+    const dbResult = await pool.query(sql);
+
+    // 3. Generate Answer
+    const answerGen = await ai.models.generateContent({
+      model: "gemini-2.5-flash",
+      contents: `Data: ${JSON.stringify(
+        dbResult.rows
+      )}. User Question: "${userQuestion}". Summarize the answer.`,
+    });
+
+    res.json({ answer: answerGen.text, sql });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: "Query processing failed" });
+  }
+});
+
+httpServer.listen(PORT, () => {
+  console.log(`Server running on port ${PORT}`);
+});

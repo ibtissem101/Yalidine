@@ -1,0 +1,110 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Parcel {
+  id                    String   @id
+  rfidTag               String   @map("rfid_tag")
+  status                String
+  recipientName         String   @map("recipient_name")
+  recipientPhone        String   @map("recipient_phone")
+  recipientAddress      String   @map("recipient_address")
+  weight                Float
+  dimensions            String
+  currentLocationLat    Float    @map("current_location_lat")
+  currentLocationLng    Float    @map("current_location_lng")
+  currentLocationName   String   @map("current_location_name")
+  destinationLat        Float    @map("destination_lat")
+  destinationLng        Float    @map("destination_lng")
+  assignedCourierId     String?  @map("assigned_courier_id")
+  assignedToManifest    Boolean  @default(false) @map("assigned_to_manifest")
+  notes                 String?
+  createdAt             DateTime @default(now()) @map("created_at")
+  updatedAt             DateTime @updatedAt @map("updated_at")
+
+  courier               Courier?        @relation(fields: [assignedCourierId], references: [id])
+  telemetry             IotTelemetry[]
+  history               ParcelHistory[]
+  anomalies             Anomaly[]
+
+  @@map("parcels")
+}
+
+model Courier {
+  id                  String   @id
+  name                String
+  phone               String
+  vehicleType         String   @map("vehicle_type")
+  vehiclePlate        String   @map("vehicle_plate")
+  currentLocationLat  Float    @map("current_location_lat")
+  currentLocationLng  Float    @map("current_location_lng")
+  status              String   @default("IDLE")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  parcels             Parcel[]
+
+  @@map("couriers")
+}
+
+model IotTelemetry {
+  id             Int      @id @default(autoincrement())
+  parcelId       String   @map("parcel_id")
+  temperature    Float?
+  humidity       Float?
+  shockG         Float?   @map("shock_g")
+  lightLux       Float?   @map("light_lux")
+  isSealBroken   Boolean  @default(false) @map("is_seal_broken")
+  timestamp      DateTime @default(now())
+
+  parcel         Parcel   @relation(fields: [parcelId], references: [id])
+
+  @@map("iot_telemetry")
+}
+
+model ParcelHistory {
+  id        Int      @id @default(autoincrement())
+  parcelId  String   @map("parcel_id")
+  status    String
+  location  String
+  notes     String?
+  timestamp DateTime @default(now())
+
+  parcel    Parcel   @relation(fields: [parcelId], references: [id])
+
+  @@map("parcel_history")
+}
+
+model Anomaly {
+  id          String   @id @default(uuid())
+  parcelId    String?  @map("parcel_id")
+  type        String
+  severity    String
+  description String
+  resolved    Boolean  @default(false)
+  timestamp   DateTime @default(now())
+
+  parcel      Parcel?  @relation(fields: [parcelId], references: [id])
+
+  @@map("anomalies")
+}
+
+model AgentLog {
+  id          Int      @id @default(autoincrement())
+  agentName   String   @map("agent_name")
+  action      String
+  result      String?
+  metadata    String?
+  timestamp   DateTime @default(now())
+
+  @@map("agent_logs")
+}
+

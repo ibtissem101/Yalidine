@@ -1,0 +1,8 @@
+{
+  "name": "Yalidine Logistics Tracker",
+  "description": "End-to-End Logistics Management System featuring Customer Tracking, Operator Registration, Warehouse RFID Scanning, Courier Verification, and Admin Monitoring.",
+  "requestFramePermissions": [
+    "camera",
+    "geolocation"
+  ]
+}
